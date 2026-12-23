@@ -7,6 +7,20 @@
     (Detailed developer log. The user-facing summary lives in UPDATE_HISTORY in the script
      and opens from the "Last updated by" link in the header.)
     ========================================================
+    - 2026-12-23: (DATA IMPORT ROBUSTNESS)
+                  1) Duplicate detection rewritten (findDuplicateRun / mergeRun): the same report saved twice within
+                     2 minutes (same offsets and Cable Cycles) counts once; data that went through Excel
+                     (seconds hidden) is matched to the original PDF. Missing details (SNs, cycles, seconds) are
+                     merged into the kept record.
+                  2) Excel paste reads columns by header name, so files with the Afterloader SN column removed
+                     (anonymized) load correctly. Without a header row, 15/21 columns = SN column removed.
+                  3) Exchange detection between pasted history (no cable SN) and new PDFs: an increase in Cable Cycles
+                     (a count that decreases with use) marks a new cable when SNs cannot be compared.
+                     A pasted New Dummy/Source flag no longer causes a second flag on the next PDF.
+                  4) PDFs that are unreadable, not PVT reports, or without exactly 6 or 12 deviation values are not
+                     imported and are listed in the new Import Notes panel. All PDF pages are read.
+                  5) Start/End Date are filled in for data without an Afterloader SN.
+                  6) Chart.js (4.6.3) and Lucide (1.89.0) pinned to fixed versions.
     - 2026-12-20: (MULTI-INSTITUTIONAL STUDY UPDATE & BUG FIXES)
                   1) Fixed calculateSourceExchanges() bug where sorting the table descending misplaced
                      New Dummy / New Source flags onto the last run of the old cable.
@@ -102,9 +116,9 @@
     <!-- Include PDF.js for parsing PDF files directly in the browser -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
     <!-- Include Lucide icons for UI iconography -->
-    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://unpkg.com/lucide@1.89.0"></script>
     <!-- Include Chart.js for data visualization -->
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3"></script>
     <style>
         /* Import Inter font for a clean, modern look */
         @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
@@ -227,7 +241,7 @@
                     Bravos PVT Fast Extractor
                 </h1>
                 <p class="text-slate-500 mt-1 text-sm">Instant extraction, clinical net error plotting, and Excel integration.</p>
-                <p class="text-slate-400 mt-1 text-[11px] italic"><a href="#" onclick="openUpdateLog(event)" title="Open the update history in a new tab" class="underline decoration-dotted underline-offset-2 hover:text-indigo-600">Last updated by Choonik Lee (December 20, 2026)</a></p>
+                <p class="text-slate-400 mt-1 text-[11px] italic"><a href="#" onclick="openUpdateLog(event)" title="Open the update history in a new tab" class="underline decoration-dotted underline-offset-2 hover:text-indigo-600">Last updated by Choonik Lee (December 23, 2026)</a></p>
             </div>
             <!-- Action buttons -->
             <div id="actionButtons" class="hidden flex flex-wrap items-center gap-2">
@@ -293,6 +307,15 @@
                         <div id="progressBar" class="h-full bg-indigo-600 transition-all duration-300 ease-out" style="width: 0%"></div>
                     </div>
                     <div id="currentFileName" class="text-xs text-slate-600 truncate italic"></div>
+                </div>
+
+                <!-- Import Notes: duplicates, PDFs that could not be read, etc. -->
+                <div id="importNotice" class="hidden bg-amber-50 rounded-xl p-4 shadow-sm border border-amber-300">
+                    <div class="flex items-center justify-between mb-1">
+                        <span class="text-xs font-bold text-amber-900">Import Notes</span>
+                        <button onclick="showImportNotice([])" title="Close" class="text-amber-700 hover:text-amber-900 font-bold text-sm leading-none">&times;</button>
+                    </div>
+                    <ul id="importNoticeList" class="text-xs text-amber-900 list-disc pl-4 space-y-1 max-h-48 overflow-y-auto break-words"></ul>
                 </div>
             </div>
 
@@ -662,6 +685,12 @@
          * Newest first. Add new entries at the top.
          */
         const UPDATE_HISTORY = [
+            { date: '2026-12-23', items: [
+                'The same report saved twice is now counted once, and Excel data can be combined with the original PDFs without duplicates.',
+                'Excel data without an Afterloader SN column (anonymized) can be pasted directly.',
+                'Cable exchanges between pasted Excel history and newly added PDFs are now detected.',
+                'New Import Notes panel lists duplicates and PDFs that could not be imported.'
+            ]},
             { date: '2026-12-20', items: [
                 'Extracted key research fields for multi-institutional analysis: Dummy/Source Cable Cycles and Pre-calibration (As-Found) offsets.',
                 'Streamlined Clipboard Export to 22 clean columns (original 14 columns preserved + Cable Cycles + Pre-Calib offsets).',
@@ -761,13 +790,95 @@
             }
         }
 
-        function getRecordDedupKey(rec) {
-            return [
-                rec.afterloader_sn || 'Unknown',
-                rec.date || 'Unknown',
-                rec.dummy_90, rec.dummy_120, rec.dummy_150,
-                rec.source_90, rec.source_120, rec.source_150
-            ].join('|');
+        const VALUE_KEYS = ['dummy_90', 'dummy_120', 'dummy_150', 'source_90', 'source_120', 'source_150'];
+        const DUPLICATE_SAVE_MS = 2 * 60 * 1000; // same report saved again within 2 minutes
+
+        /** Groups runs that could be duplicates: same afterloader and same six offsets. */
+        function getValueKey(rec) {
+            return [rec.afterloader_sn || 'Unknown', ...VALUE_KEYS.map(k => rec[k])].join('|');
+        }
+
+        /**
+         * Two runs with the same afterloader and offsets are the same run when
+         * 1) the date/time is identical, or
+         * 2) they share the same minute and one has no seconds (Excel hides them), or
+         * 3) both Cable Cycles match and they are within 2 minutes (report saved twice;
+         *    every real run changes the Cable Cycles).
+         * Different Cable Cycles always mean different runs.
+         */
+        function isSameRun(a, b) {
+            const known = (v) => v !== null && v !== undefined;
+            const cycleKeys = ['dummy_cable_cycles', 'source_cable_cycles'];
+            if (cycleKeys.some(k => known(a[k]) && known(b[k]) && a[k] !== b[k])) return false;
+            if (a.date === b.date) return true;
+            if (a.sortTime === 0 || b.sortTime === 0) return false;
+
+            const minute = (r) => Math.floor(r.sortTime / 60000);
+            const noSeconds = (r) => r.sortTime % 60000 === 0;
+            if (minute(a) === minute(b) && (noSeconds(a) || noSeconds(b))) return true;
+
+            return cycleKeys.every(k => known(a[k]) && known(b[k]))
+                && Math.abs(a.sortTime - b.sortTime) <= DUPLICATE_SAVE_MS;
+        }
+
+        /** Fills details missing from the kept record with those of its duplicate. */
+        function mergeRun(kept, dup) {
+            ['dummy_sn', 'source_sn'].forEach(k => {
+                if (kept[k] === 'Unknown' && dup[k] !== 'Unknown') kept[k] = dup[k];
+            });
+            Object.keys(dup).forEach(k => {
+                if ((k.startsWith('pre_') || k.endsWith('_cycles')) && kept[k] === null) kept[k] = dup[k];
+            });
+            ['calibration_performed', 'pasted_new_dummy', 'pasted_new_source'].forEach(k => {
+                kept[k] = kept[k] || dup[k];
+            });
+            // Same minute, but only the duplicate knows the seconds
+            if (kept.sortTime % 60000 === 0 && Math.floor(kept.sortTime / 60000) === Math.floor(dup.sortTime / 60000)) {
+                kept.date = dup.date;
+                kept.sortTime = dup.sortTime;
+            }
+        }
+
+        /** Adds runs to allResults, merging duplicates. Returns the number of duplicates. */
+        function addRuns(newRuns) {
+            const groups = new Map();
+            const addToGroup = (r) => {
+                const key = getValueKey(r);
+                if (!groups.has(key)) groups.set(key, []);
+                groups.get(key).push(r);
+            };
+            allResults.forEach(addToGroup);
+
+            let duplicates = 0;
+            newRuns.forEach(run => {
+                const match = (groups.get(getValueKey(run)) || []).find(r => isSameRun(r, run));
+                if (match) {
+                    mergeRun(match, run);
+                    duplicates++;
+                } else {
+                    allResults.push(run);
+                    addToGroup(run);
+                }
+            });
+            return duplicates;
+        }
+
+        /** Shows messages in the Import Notes panel (an empty list hides it). */
+        function showImportNotice(messages) {
+            const panel = getEl('importNotice');
+            const list = getEl('importNoticeList');
+            if (!panel || !list) return;
+            list.innerHTML = '';
+            messages.forEach(msg => {
+                const li = document.createElement('li');
+                li.textContent = msg;
+                list.appendChild(li);
+            });
+            panel.classList.toggle('hidden', messages.length === 0);
+        }
+
+        function duplicateNote(count) {
+            return `${count} duplicate record${count === 1 ? '' : 's'} found and counted once.`;
         }
 
         async function handleFiles(e) {
@@ -776,8 +887,8 @@
 
             files.sort((a, b) => a.name.localeCompare(b.name));
 
-            const existingKeys = new Set(allResults.map(getRecordDedupKey));
-            let skippedDuplicates = 0;
+            const newRuns = [];
+            const notes = [];
 
             getEl('progressContainer').classList.remove('hidden');
             let processedCount = 0;
@@ -785,27 +896,20 @@
                 processedCount++;
                 updateProgress(processedCount, files.length, file.name);
                 try {
-                    const data = await processPdf(file);
-                    const key = getRecordDedupKey(data);
-                    if (existingKeys.has(key)) {
-                        skippedDuplicates++;
-                        continue;
-                    }
-                    existingKeys.add(key);
-                    allResults.push(data);
-                    
-                    if (!activeAfterloader && data.afterloader_sn !== 'Unknown') {
-                        activeAfterloader = data.afterloader_sn;
-                    }
-                } catch (err) { console.error("Error processing " + file.name, err); }
+                    newRuns.push(await processPdf(file));
+                } catch (err) {
+                    console.error("Error processing " + file.name, err);
+                    notes.push(`${file.name}: not imported. ${err.isPvtMessage ? err.message : 'The PDF could not be read.'}`);
+                }
             }
             getEl('progressContainer').classList.add('hidden');
-            if (skippedDuplicates > 0) {
-                console.info(`Skipped ${skippedDuplicates} duplicate PVT record(s).`);
-            }
-            
+
+            const duplicates = addRuns(newRuns);
+            if (duplicates > 0) notes.unshift(duplicateNote(duplicates));
+
             updateDateRange();
             renderAll();
+            showImportNotice(notes);
             
             if(e.target) e.target.value = '';
             lucide.createIcons();
@@ -820,10 +924,12 @@
         async function processPdf(file) {
             const arrayBuffer = await file.arrayBuffer();
             const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-            const page = await pdf.getPage(1);
-            const content = await page.getTextContent();
-            
-            const fullText = content.items.map(item => item.str).join(' ');
+            const pageTexts = [];
+            for (let p = 1; p <= pdf.numPages; p++) {
+                const content = await (await pdf.getPage(p)).getTextContent();
+                pageTexts.push(content.items.map(item => item.str).join(' '));
+            }
+            const fullText = pageTexts.join(' ');
 
             const textDateTimeMatch = fullText.match(/(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})/);
             const textDateMatch = fullText.match(/(\d{4}-\d{2}-\d{2})/);
@@ -855,13 +961,22 @@
             let preS = new Array(null, null, null);
             let hasCalibration = false;
 
-            if (allNumbers.length >= 12) {
+            // 6 values = routine run, 12 = before + after calibration. Anything else cannot be assigned safely.
+            if (allNumbers.length !== 6 && allNumbers.length !== 12) {
+                const err = new Error(allNumbers.length === 0
+                    ? 'No PVT deviation values found.'
+                    : `Found ${allNumbers.length} deviation values instead of 6 or 12. Please check this report manually.`);
+                err.isPvtMessage = true;
+                throw err;
+            }
+
+            if (allNumbers.length === 12) {
                 hasCalibration = true;
                 preD = allNumbers.slice(0, 3).map(v => parseFloat(v));
                 preS = allNumbers.slice(3, 6).map(v => parseFloat(v));
                 d = allNumbers.slice(6, 9).map(v => parseFloat(v));
                 s = allNumbers.slice(9, 12).map(v => parseFloat(v));
-            } else if (allNumbers.length >= 6) {
+            } else {
                 d = allNumbers.slice(0, 3).map(v => parseFloat(v));
                 s = allNumbers.slice(3, 6).map(v => parseFloat(v));
             }
@@ -934,6 +1049,39 @@
             }
         }
 
+        function mapHeaderColumns(cells) {
+            const names = cells.map(c => c.toLowerCase().replace(/[^a-z0-9]/g, '').replace(/(error)?(cm)?$/, ''));
+            const find = (...options) => names.findIndex(n => options.includes(n));
+            const triple = (prefix) => [90, 120, 150].map(dist => find(prefix + dist));
+            const map = {
+                date: find('date', 'datum', 'datetime'),
+                dummy: triple('dummy'), source: triple('source'),
+                calib: find('calibrationperformed', 'calibration'),
+                newDummy: find('newdummy'), newSource: find('newsource'),
+                sn: find('afterloadersn', 'machinesn'),
+                dummyCycles: find('dummycablecycles'), sourceCycles: find('sourcecablecycles'),
+                preDummy: triple('precalibdummy'), preSource: triple('precalibsource')
+            };
+            return [map.date, ...map.dummy, ...map.source].includes(-1) ? null : map;
+        }
+
+        /** Column positions for data pasted without a header row. */
+        function mapColumnsByCount(count) {
+            const seq = (start) => [start, start + 1, start + 2];
+            const none = [-1, -1, -1];
+            if (count < 13) {
+                return { date: 0, dummy: seq(1), source: seq(4), calib: 7, newDummy: 8, newSource: 9, sn: 10,
+                    dummyCycles: -1, sourceCycles: -1, preDummy: none, preSource: none };
+            }
+            const snRemoved = count === 13 || count === 15 || count === 21; // 14/16/22-column layout without the SN
+            const next = snRemoved ? 13 : 14;
+            const hasCycles = count >= next + 2 && count <= 24;
+            const hasPre = count >= next + 8 && count <= 24;
+            return { date: 0, dummy: seq(4), source: seq(7), calib: 10, newDummy: 11, newSource: 12, sn: snRemoved ? -1 : 13,
+                dummyCycles: hasCycles ? next : -1, sourceCycles: hasCycles ? next + 1 : -1,
+                preDummy: hasPre ? seq(next + 2) : none, preSource: hasPre ? seq(next + 5) : none };
+        }
+
         /**
          * Parses tabular TSV data pasted from Excel or previously copied clipboard content.
          * Universal parser that reliably handles:
@@ -941,6 +1089,7 @@
          * 2) Legacy 11-column format: Date, 3x Dummy, 3x Source, Calib, NewDum, NewSrc, SN
          * 3) Legacy 8-column format: Date, 3x Dummy, 3x Source, Calib
          * 4) US and European decimal points (. vs ,) and international dates
+         * With a header row, columns are found by name, so missing columns (e.g. Afterloader SN) are fine.
          */
         function processPastedText(text) {
             const rows = text.split(/\r\n|\n|\r/);
@@ -959,25 +1108,29 @@
                 return isNaN(n) ? null : n; 
             };
 
-            // Detect if the entire text contains the new 14-column header
-            const firstRowLower = (rows.at(0) || '').toLowerCase();
-            const hasHeaderRow = firstRowLower.includes('date') || firstRowLower.includes('datum');
+            let headerMap = null;
+            let unreadableRows = 0;
 
-            rows.forEach((row, rowIdx) => {
+            rows.forEach((row) => {
                 const cols = row.split('\t').map(c => c.trim());
                 if (cols.length < 7) return; // Skip invalid rows
 
-                let rawDate = cols.at(0) || '';
+                const foundHeader = mapHeaderColumns(cols);
+                if (foundHeader) { headerMap = foundHeader; return; }
+                const map = headerMap || mapColumnsByCount(cols.length);
+                const cell = (i) => (i >= 0 && i < cols.length) ? cols.at(i) : '';
+
+                const rawDate = cell(map.date);
                 if (!rawDate) return;
 
-                // Skip header line if present
+                // Skip unrecognized header lines
                 const rawDateLower = rawDate.toLowerCase();
                 if (rawDateLower === 'date' || rawDateLower === 'datum' || rawDateLower.includes('date/time')) return;
 
                 // 1. Universal Date Extractor (Handles -, ., / separators safely; dot separator defaults to DD.MM.YYYY)
                 const dateRegex = /^(\d{1,4})([-./])(\d{1,2})\2(\d{1,4})/;
                 const dateMatch = rawDate.match(dateRegex);
-                if (!dateMatch) return; // Skip row if no date is found
+                if (!dateMatch) { unreadableRows++; return; } // Skip row if no date is found
                 
                 let p1 = dateMatch.at(1);
                 let sep = dateMatch.at(2);
@@ -1021,82 +1174,22 @@
                 let fullDisplayDate = `${formattedDate} ${finalTime}`;
                 const timeForSort = new Date(`${formattedDate}T${finalTime}`).getTime();
 
-                // 3. Robust Layout Detection (14-column vs Legacy 8/11-column)
-                // In 14-col export: Cols 1,2,3 are Diff | Cols 4,5,6 are Dummy | Cols 7,8,9 are Source
-                // In Legacy export: Cols 1,2,3 are Dummy | Cols 4,5,6 are Source
-                const is14ColLayout = (cols.length >= 13) || (hasHeaderRow && firstRowLower.includes('src-dum'));
-
-                let d90, d120, d150, s90, s120, s150;
-                let calibIndex, newDummyIndex, newSourceIndex, snIndex;
-
-                if (is14ColLayout) {
-                    // Cols 1, 2, 3 are diff (can be recalculated, but Dummy is at 4,5,6 and Source at 7,8,9)
-                    d90  = parseVal(cols.at(4));
-                    d120 = parseVal(cols.at(5));
-                    d150 = parseVal(cols.at(6));
-
-                    s90  = parseVal(cols.at(7));
-                    s120 = parseVal(cols.at(8));
-                    s150 = parseVal(cols.at(9));
-
-                    calibIndex     = 10;
-                    newDummyIndex  = 11;
-                    newSourceIndex = 12;
-                    snIndex        = 13;
-                } else {
-                    // Legacy layout
-                    d90  = parseVal(cols.at(1));
-                    d120 = parseVal(cols.at(2));
-                    d150 = parseVal(cols.at(3));
-
-                    s90  = parseVal(cols.at(4));
-                    s120 = parseVal(cols.at(5));
-                    s150 = parseVal(cols.at(6));
-
-                    calibIndex     = 7;
-                    newDummyIndex  = 8;
-                    newSourceIndex = 9;
-                    snIndex        = 10;
-                }
-
-                let hasCalib = false;
-                if (cols.length > calibIndex && cols.at(calibIndex)) {
-                    const val = cols.at(calibIndex).toLowerCase();
-                    hasCalib = val.includes('yes') || val.includes('true') || val.includes('ja') || val.includes('wahr');
-                }
-
-                let pastedNewDummy = false;
-                if (cols.length > newDummyIndex && cols.at(newDummyIndex)) {
-                    const val = cols.at(newDummyIndex).toLowerCase();
-                    pastedNewDummy = val.includes('yes') || val.includes('true') || val.includes('ja') || val.includes('wahr');
-                }
-
-                let pastedNewSource = false;
-                if (cols.length > newSourceIndex && cols.at(newSourceIndex)) {
-                    const val = cols.at(newSourceIndex).toLowerCase();
-                    pastedNewSource = val.includes('yes') || val.includes('true') || val.includes('ja') || val.includes('wahr');
-                }
-
-                let pastedAfterloaderSn = 'Unknown';
-                if (cols.length > snIndex && cols.at(snIndex)) {
-                    pastedAfterloaderSn = cols.at(snIndex).trim() || 'Unknown';
-                }
-
-                // Streamlined 22-col export fields (cols 14-15: Cable Cycles, cols 16-21: Pre-Calib Dummy/Source)
+                // 3. Values, flags and SN from the detected columns
+                const isYes = (v) => ['yes', 'true', 'ja', 'wahr'].some(word => v.toLowerCase().includes(word));
                 const parseIntVal = (v) => {
-                    if (!v) return null;
-                    const n = parseInt(String(v).replace(/[,.\s]/g, ''), 10);
+                    const n = parseInt(v.replace(/[,.\s]/g, ''), 10);
                     return isNaN(n) ? null : n;
                 };
-                const hasStreamlinedCols = is14ColLayout && cols.length >= 16 && cols.length <= 24;
-                const dumCyc = hasStreamlinedCols ? parseIntVal(cols.at(14)) : null;
-                const srcCyc = hasStreamlinedCols ? parseIntVal(cols.at(15)) : null;
-                const pd90   = hasStreamlinedCols && cols.length >= 22 ? parseVal(cols.at(16)) : null;
-                const pd120  = hasStreamlinedCols && cols.length >= 22 ? parseVal(cols.at(17)) : null;
-                const pd150  = hasStreamlinedCols && cols.length >= 22 ? parseVal(cols.at(18)) : null;
-                const ps90   = hasStreamlinedCols && cols.length >= 22 ? parseVal(cols.at(19)) : null;
-                const ps120  = hasStreamlinedCols && cols.length >= 22 ? parseVal(cols.at(20)) : null;
-                const ps150  = hasStreamlinedCols && cols.length >= 22 ? parseVal(cols.at(21)) : null;
+                const [d90, d120, d150] = map.dummy.map(i => parseVal(cell(i)));
+                const [s90, s120, s150] = map.source.map(i => parseVal(cell(i)));
+                const [pd90, pd120, pd150] = map.preDummy.map(i => parseVal(cell(i)));
+                const [ps90, ps120, ps150] = map.preSource.map(i => parseVal(cell(i)));
+                const hasCalib = isYes(cell(map.calib));
+                const pastedNewDummy = isYes(cell(map.newDummy));
+                const pastedNewSource = isYes(cell(map.newSource));
+                const pastedAfterloaderSn = cell(map.sn) || 'Unknown';
+                const dumCyc = parseIntVal(cell(map.dummyCycles));
+                const srcCyc = parseIntVal(cell(map.sourceCycles));
 
                 newEntries.push({
                     id: Math.random().toString(36).substr(2, 9),
@@ -1126,17 +1219,14 @@
             });
 
             if (newEntries.length > 0) {
-                const existingKeys = new Set(allResults.map(getRecordDedupKey));
-                const dedupedEntries = [];
-                newEntries.forEach(entry => {
-                    const key = getRecordDedupKey(entry);
-                    if (!existingKeys.has(key)) {
-                        existingKeys.add(key);
-                        dedupedEntries.push(entry);
-                    }
-                });
-                allResults = allResults.concat(dedupedEntries);
-                
+                const duplicates = addRuns(newEntries);
+                const notes = [];
+                if (duplicates > 0) notes.push(duplicateNote(duplicates));
+                if (unreadableRows > 0) notes.push(`${unreadableRows} row(s) skipped: no readable date.`);
+                if (newEntries.some(e => e.afterloader_sn === 'Unknown')) {
+                    notes.push('No Afterloader SN in the pasted data: these records are grouped as one afterloader ("Unknown").');
+                }
+
                 if (!activeAfterloader && newEntries.length > 0) {
                     const firstValidSN = newEntries.find(e => e.afterloader_sn !== 'Unknown');
                     if (firstValidSN) activeAfterloader = firstValidSN.afterloader_sn;
@@ -1151,15 +1241,21 @@
                 }
                 
                 renderAll();
+                showImportNotice(notes);
             }
         }
 
-        function renderAfterloaderTabs() {
+        /** Makes sure an afterloader that has data is selected. Returns all SNs, sorted. */
+        function ensureActiveAfterloader() {
             const uniqueSNs = Array.from(new Set(allResults.map(r => r.afterloader_sn))).sort();
-            
             if (!activeAfterloader || !uniqueSNs.includes(activeAfterloader)) {
                 activeAfterloader = uniqueSNs.at(0) || 'Unknown';
             }
+            return uniqueSNs;
+        }
+
+        function renderAfterloaderTabs() {
+            const uniqueSNs = ensureActiveAfterloader();
 
             const container = getEl('afterloaderTabsContainer');
             const section = getEl('machineTabsSection');
@@ -1204,6 +1300,7 @@
         function updateDateRange() {
             viewWindow = null; // back to the full range of the active afterloader
             if (allResults.length === 0) return;
+            ensureActiveAfterloader();
             
             const machineData = allResults.filter(r => r.afterloader_sn === activeAfterloader);
             if (machineData.length === 0) return;
@@ -1243,43 +1340,45 @@
             }
         }
 
+        /**
+         * Flags the first run of each new cable ('dummy' or 'source'). Runs must be oldest first.
+         * Cable SNs are compared when both are known. Otherwise (pasted data has no cable SN) an increase in
+         * Cable Cycles marks a new cable, because this count only goes down while a cable is in use.
+         */
+        function markCableExchanges(records, cable) {
+            let lastSn = null;
+            let lastCycles = null;
+            let lastTime = 0;
+
+            records.forEach(item => {
+                const sn = item[cable + '_sn'] && item[cable + '_sn'] !== 'Unknown' ? item[cable + '_sn'] : null;
+                const cycles = item[cable + '_cable_cycles'];
+                const hasCycles = cycles !== null && cycles !== undefined;
+
+                let isNew = item['pasted_new_' + cable];
+                if (!isNew) {
+                    if (sn && lastSn) isNew = sn !== lastSn;
+                    else isNew = hasCycles && lastCycles !== null && item.sortTime > lastTime && cycles > lastCycles;
+                }
+                item['is_new_' + cable] = isNew;
+
+                if (sn) lastSn = sn;
+                else if (isNew) lastSn = null; // new cable, SN not known
+                if (hasCycles) lastCycles = cycles;
+                lastTime = item.sortTime;
+            });
+        }
+
         function calculateSourceExchanges() {
             const uniqueSNs = Array.from(new Set(allResults.map(r => r.afterloader_sn)));
-            
+
             uniqueSNs.forEach(machine => {
-                let current_dummy_sn = null;
-                let current_source_sn = null;
                 // Always traverse chronologically (oldest -> newest) regardless of table sortOrder
                 const machineRecords = allResults
                     .filter(r => r.afterloader_sn === machine)
                     .sort((a, b) => a.sortTime - b.sortTime);
-                
-                machineRecords.forEach(item => {
-                    item.is_new_dummy = false;
-                    item.is_new_source = false;
-                    
-                    if (item.pasted_new_dummy) {
-                        item.is_new_dummy = true;
-                    } else if (item.dummy_sn && item.dummy_sn !== 'Unknown') {
-                        if (current_dummy_sn === null) {
-                            current_dummy_sn = item.dummy_sn; 
-                        } else if (current_dummy_sn !== item.dummy_sn) {
-                            item.is_new_dummy = true;
-                            current_dummy_sn = item.dummy_sn; 
-                        }
-                    }
-
-                    if (item.pasted_new_source) {
-                        item.is_new_source = true;
-                    } else if (item.source_sn && item.source_sn !== 'Unknown') {
-                        if (current_source_sn === null) {
-                            current_source_sn = item.source_sn;
-                        } else if (current_source_sn !== item.source_sn) {
-                            item.is_new_source = true;
-                            current_source_sn = item.source_sn;
-                        }
-                    }
-                });
+                markCableExchanges(machineRecords, 'dummy');
+                markCableExchanges(machineRecords, 'source');
             });
         }
 
@@ -2086,6 +2185,7 @@
         function clearResults() {
             allResults = new Array();
             activeAfterloader = null;
+            showImportNotice([]);
 
             getEl('dataViewContainer').classList.add('hidden');
             getEl('dataViewContainer').classList.remove('flex');
@@ -2166,7 +2266,7 @@
                     <meta charset="UTF-8">
                     <title>Bravos PVT Report</title>
                     <script src="https://cdn.tailwindcss.com"><\/script>
-                    <script src="https://cdn.jsdelivr.net/npm/chart.js"><\/script>
+                    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3"><\/script>
                     <style>
                         @page { size: letter portrait; margin: 0; }
                         @media print {
