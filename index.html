@@ -7,6 +7,11 @@
     (Detailed developer log. The user-facing summary lives in UPDATE_HISTORY in the script
      and opens from the "Last updated by" link in the header.)
     ========================================================
+    - 2026-12-30: (LARGE-BATCH PDF MEMORY FIX)
+                  1) Fixed PDF.js worker memory leak that caused large batches (>500 PDFs, reported at file 513)
+                     to stall: now calls page.cleanup() and destroys each PDF document / loadingTask in a finally block.
+                  2) Added periodic event-loop yield (every 25 files) during batch import so progress updates
+                     stay responsive and browser GC can reclaim memory.
     - 2026-12-23: (DATA IMPORT ROBUSTNESS)
                   1) Duplicate detection rewritten (findDuplicateRun / mergeRun): the same report saved twice within
                      2 minutes (same offsets and Cable Cycles) counts once; data that went through Excel
@@ -241,7 +246,7 @@
                     Bravos PVT Fast Extractor
                 </h1>
                 <p class="text-slate-500 mt-1 text-sm">Instant extraction, clinical net error plotting, and Excel integration.</p>
-                <p class="text-slate-400 mt-1 text-[11px] italic"><a href="#" onclick="openUpdateLog(event)" title="Open the update history in a new tab" class="underline decoration-dotted underline-offset-2 hover:text-indigo-600">Last updated by Choonik Lee (December 23, 2026)</a></p>
+                <p class="text-slate-400 mt-1 text-[11px] italic"><a href="#" onclick="openUpdateLog(event)" title="Open the update history in a new tab" class="underline decoration-dotted underline-offset-2 hover:text-indigo-600">Last updated by Choonik Lee (December 30, 2026)</a></p>
             </div>
             <!-- Action buttons -->
             <div id="actionButtons" class="hidden flex flex-wrap items-center gap-2">
@@ -685,6 +690,9 @@
          * Newest first. Add new entries at the top.
          */
         const UPDATE_HISTORY = [
+            { date: '2026-12-30', items: [
+                'Fixed a PDF.js memory leak that caused large single-batch imports (>500 PDFs) to stall.'
+            ]},
             { date: '2026-12-23', items: [
                 'The same report saved twice is now counted once, and Excel data can be combined with the original PDFs without duplicates.',
                 'Excel data without an Afterloader SN column (anonymized) can be pasted directly.',
@@ -901,6 +909,9 @@
                     console.error("Error processing " + file.name, err);
                     notes.push(`${file.name}: not imported. ${err.isPvtMessage ? err.message : 'The PDF could not be read.'}`);
                 }
+                if (processedCount % 25 === 0) {
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                }
             }
             getEl('progressContainer').classList.add('hidden');
 
@@ -923,11 +934,23 @@
 
         async function processPdf(file) {
             const arrayBuffer = await file.arrayBuffer();
-            const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+            const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+            let pdf = null;
             const pageTexts = [];
-            for (let p = 1; p <= pdf.numPages; p++) {
-                const content = await (await pdf.getPage(p)).getTextContent();
-                pageTexts.push(content.items.map(item => item.str).join(' '));
+            try {
+                pdf = await loadingTask.promise;
+                for (let p = 1; p <= pdf.numPages; p++) {
+                    const page = await pdf.getPage(p);
+                    const content = await page.getTextContent();
+                    pageTexts.push(content.items.map(item => item.str).join(' '));
+                    page.cleanup();
+                }
+            } finally {
+                if (pdf) {
+                    try { await pdf.destroy(); } catch (e) {}
+                } else {
+                    try { await loadingTask.destroy(); } catch (e) {}
+                }
             }
             const fullText = pageTexts.join(' ');
 
